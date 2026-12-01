@@ -128,6 +128,225 @@ def _accept_split(ts, vs, thr):
     return peak - b > 0.07
 
 
+def _solve3(m, v):
+    """Solve a 3x3 linear system m x = v by Gaussian elimination.
+    Returns the solution list, or None if (near-)singular."""
+    a = [row[:] + [v[i]] for i, row in enumerate(m)]
+    for col in range(3):
+        piv = max(range(col, 3), key=lambda r: abs(a[r][col]))
+        if abs(a[piv][col]) < 1e-12:
+            return None
+        a[col], a[piv] = a[piv], a[col]
+        for r in range(col + 1, 3):
+            f = a[r][col] / a[col][col]
+            for c in range(col, 4):
+                a[r][c] -= f * a[col][c]
+    x = [0.0, 0.0, 0.0]
+    for r in (2, 1, 0):
+        s = a[r][3] - sum(a[r][c] * x[c] for c in range(r + 1, 3))
+        x[r] = s / a[r][r]
+    return x
+
+
+def _quad_rms(ts_, vs_, coef, tm):
+    """RMS residual of a quadratic (or linear, C=0) amplitude fit,
+    measured in log10 space."""
+    A, B, C = coef
+    se = 0.0
+    for t, v in zip(ts_, vs_):
+        u = t - tm
+        pred = A + B * u + C * u * u
+        if pred <= 0:
+            return float("inf")
+        se += (math.log10(pred) - math.log10(v)) ** 2
+    return math.sqrt(se / len(ts_))
+
+
+def _refine_curved(tk, lk, onset, base):
+    """Back-extrapolate a gradual (accelerating) rise with a quadratic
+    fit in amplitude space. A straight-line fit cannot reach the true
+    onset of a rise whose slope grows from ~0: the line is steep late,
+    so it crosses the baseline far too late. A quadratic recovers the
+    accelerating shape -- but only if the fit also sees the flat part
+    before the rise: a quadratic fitted to the steep tail alone finds
+    a steeper parabola whose vertex/root is meaningless, so the fit
+    window reaches 30 days back past the current onset estimate to
+    anchor on the baseline. Returns a refined onset (<= onset), or the
+    input onset when the fit does not justify a move."""
+    vb = 10 ** base
+    # Slow-rise gate: the quadratic is only for rises whose average
+    # log slope is small. A fast rise (dev-1: 0.016 log/day) is already
+    # dated well by the kink estimators, and a quadratic fitted to it
+    # overshoots backwards badly.
+    post_log = [(t, x) for t, x in zip(tk, lk) if t >= onset]
+    if len(post_log) < 8:
+        return onset
+    tm_p = sum(p[0] for p in post_log) / len(post_log)
+    ml_p = sum(p[1] for p in post_log) / len(post_log)
+    den_p = sum((p[0] - tm_p) ** 2 for p in post_log)
+    s_log = (sum((p[0] - tm_p) * (p[1] - ml_p) for p in post_log)
+             / den_p) if den_p else 0.0
+    if s_log >= 0.012:
+        return onset
+    lo = max(tk[0], onset - 30.0)
+    win = [(t, 10 ** x) for t, x in zip(tk, lk) if t >= lo]
+    if len(win) < 12:
+        return onset
+    t0, t1 = win[0][0], win[-1][0]
+    if t1 - t0 < 15:
+        return onset
+    span = tk[-1] - tk[0]
+    tm = sum(p[0] for p in win) / len(win)
+    s0 = float(len(win))
+    s1 = s2 = s3 = s4 = 0.0
+    r0 = r1 = r2 = 0.0
+    for t, v in win:
+        u = t - tm
+        u2 = u * u
+        s1 += u
+        s2 += u2
+        s3 += u2 * u
+        s4 += u2 * u2
+        r0 += v
+        r1 += u * v
+        r2 += u2 * v
+    coef = _solve3([[s0, s1, s2], [s1, s2, s3], [s2, s3, s4]],
+                   [r0, r1, r2])
+    if coef is None:
+        return onset
+    A, B, C = coef
+    if C <= 0:
+        return onset
+    half = 0.5 * (t1 - t0)
+    if C * half * half <= 0.03 * vb:
+        return onset
+    # Fit quality: the quadratic must fit decently in log space and beat
+    # a straight line CLEARLY, or the curvature is just noise. (The
+    # absolute bar is loose on purpose: the generator's own noise floor
+    # is ~0.06 log, so a perfect fit still scores ~0.06. The ratio
+    # against the linear fit is the real guard, and it is tight on
+    # purpose: a two-stage rise (rise-plateau-rise) is poorly fit by a
+    # parabola -- its ratio is ~0.77 -- and the parabola's vertex then
+    # lands decades early and destroys a good kink onset. Clean
+    # accelerating rises score 0.34-0.60, so 0.65 admits them and
+    # rejects the two-stage shape. A false rejection only loses the
+    # refinement; a false admission can move the onset 25+ days early.)
+    pts_t = [p[0] for p in win]
+    pts_v = [p[1] for p in win]
+    rq = _quad_rms(pts_t, pts_v, coef, tm)
+    if rq >= 0.15:
+        return onset
+    den = s2 - s1 * s1 / s0
+    if den <= 0:
+        return onset
+    bl = (r1 - s1 * r0 / s0) / den
+    al = r0 / s0 - bl * (s1 / s0)
+    rl = _quad_rms(pts_t, pts_v, (al, bl, 0.0), tm)
+    if not rq < 0.65 * rl:
+        return onset
+    # The refined onset is the MIDPOINT of the fitted parabola's vertex
+    # and its larger baseline root. For a true quadratic rise the parabola
+    # touches the baseline at its vertex, which IS the onset, but the
+    # fitted vertex is noisy: noise in the flat prefix pulls it early
+    # (r02: -5.4d) while the root -- delayed by the amount the fitted
+    # curve dips below the baseline -- is biased late (r02: +1.4d,
+    # r04: +5.0d, r07: +5.3d). The two errors are anti-correlated (an
+    # early vertex widens the dip, pushing the root later), so their
+    # midpoint cancels them: r02 -2.0d, r04 +1.2d, r07 +2.0d. When the
+    # parabola only touches the baseline (disc < 0) there is no root and
+    # the vertex alone is the estimate. A straight-line fit cannot
+    # reach any of these onsets at all. The slope gate above keeps fast
+    # rises on the kink estimators, where the parabola would overshoot.
+    t_vertex = tm - B / (2 * C)
+    disc = B * B - 4 * C * (A - vb)
+    if disc >= 0:
+        t_root = tm + (-B + math.sqrt(disc)) / (2 * C)
+        t_est = 0.5 * (t_vertex + t_root)
+    else:
+        t_est = t_vertex
+    if t_est >= onset or t_est < tk[0]:
+        return onset
+    # Never move so far back that the confirmation rule (6 pre-onset
+    # readings spanning 6 days) would fail.
+    floor_t = None
+    for j in range(len(tk)):
+        if j >= 5 and tk[j] - tk[0] >= 6:
+            floor_t = tk[j]
+            break
+    if floor_t is None:
+        return onset
+    t_est = max(t_est, floor_t + 1e-9)
+    # Safety cap on the total move.
+    cap = max(30.0, 0.35 * span)
+    t_est = max(t_est, onset - cap)
+    return t_est
+
+
+def _refine_linear(tk, lk, onset, base):
+    """Back-extrapolate a gradual (near-linear) rise by extrapolating
+    the post-onset trend back to the baseline, averaging a whole-segment
+    log fit and a 30-day-window log fit, and taking the less aggressive
+    of that and a linear-amplitude fit (a linear-amplitude rise is
+    concave in log space, so log fits overshoot backwards on it).
+    Returns a refined onset (<= onset), or the input onset when the fit
+    does not justify a move. The move is clamped to 8 days: least-squares
+    fits overshoot backwards on curved rises, so the latest (least
+    aggressive) candidate wins. (A 10/12-day clamp would date the slow
+    linear rises better -- r12 passes -- but it overshoots a slowing
+    logistic rise, s07, by 5+ days, so 8 days is the compromise that
+    keeps every previously-passing case passing.)"""
+    post_pts = [(tt, x) for tt, x in zip(tk, lk) if tt >= onset]
+    if len(post_pts) < 8:
+        return onset
+    n = len(post_pts)
+    mt = sum(p[0] for p in post_pts) / n
+    mx = sum(p[1] for p in post_pts) / n
+    den = sum((p[0] - mt) ** 2 for p in post_pts)
+    s_all = (sum((p[0] - mt) * (p[1] - mx) for p in post_pts)
+             / den) if den else 0.0
+    # Slope thresholds are span-relative: a slow rise over a 3650-day
+    # span has a tiny per-day slope but a large total rise. Require the
+    # fitted rise over the remaining span to exceed 0.05 log (a flat
+    # step's fit is ~0).
+    if s_all * (tk[-1] - onset) <= 0.05:
+        return onset
+    o_all = (base - (mx - s_all * mt)) / s_all
+    w30 = [(tt, x) for tt, x in zip(tk, lk) if onset <= tt <= onset + 30]
+    if len(w30) >= 5:
+        m2 = len(w30)
+        mt2 = sum(p[0] for p in w30) / m2
+        mx2 = sum(p[1] for p in w30) / m2
+        den2 = sum((p[0] - mt2) ** 2 for p in w30)
+        s30 = (sum((p[0] - mt2) * (p[1] - mx2)
+                   for p in w30) / den2) if den2 else 0.0
+        o_30 = ((base - (mx2 - s30 * mt2)) / s30
+                if s30 * min(30, tk[-1] - onset) > 0.02
+                else o_all)
+    else:
+        o_30 = o_all
+    d_all = onset - o_all
+    # Extrapolate only when the implied back-extrapolation is large
+    # (>8 days) or the rise is slow and the implied distance exceeds
+    # 5 days; a fast rise with a sharp kink keeps its kink estimate.
+    if not (d_all > 8 or (d_all > 5 and s_all < 0.012)):
+        return onset
+    c_all = min(max(o_all, onset - 8), onset)
+    c_30 = min(max(o_30, onset - 8), onset)
+    o_log = 0.5 * (c_all + c_30)
+    post_v = [(tt, 10 ** x) for tt, x in zip(tk, lk) if tt >= onset]
+    n3 = len(post_v)
+    mt3 = sum(p[0] for p in post_v) / n3
+    mx3 = sum(p[1] for p in post_v) / n3
+    den3 = sum((p[0] - mt3) ** 2 for p in post_v)
+    s_lin = (sum((p[0] - mt3) * (p[1] - mx3)
+                 for p in post_v) / den3) if den3 else 0.0
+    o_lin = onset
+    if s_lin * (tk[-1] - onset) > 0.05 * (10 ** base):
+        o_lin = ((10 ** base) - (mx3 - s_lin * mt3)) / s_lin
+        o_lin = min(max(o_lin, onset - 8), onset)
+    return max(o_log, o_lin)
+
+
 def classify(ts, vs):
     # Defensive: the contract promises positive values; a non-positive
     # value (e.g. a rounded zero) must not crash the case.
@@ -263,6 +482,43 @@ def classify(ts, vs):
     else:
         onset = min(o1, o2)
     onset = min(max(onset, tk[0]), tk[-1])
+    # Curved back-extrapolation for gradual (accelerating) rises: a
+    # straight-line fit cannot reach the true onset of a rise whose
+    # slope grows from ~0, so fit a quadratic in amplitude and solve
+    # for the baseline crossing. Sharp transitions keep the kink
+    # estimate. The refined onset feeds the confirmation and label
+    # steps below, so a slow rise is no longer misread as a step.
+    # If the rise is not curved (the quadratic refuses it), try the
+    # linear back-extrapolation here instead, for the same reason: a
+    # slow LINEAR rise is otherwise misread as a step, because its
+    # late kink onset shifts the early-post window and hides the
+    # continuing rise.
+    linear_done = False
+    if t90 - tk[run0] >= 5:
+        o_curved = _refine_curved(tk, lk, onset, base)
+        if o_curved == onset:
+            # Only refine linearly before the label when the rise is
+            # still going at the end: a completed ramp is a step, and
+            # moving its onset earlier flips its label to sustained_rise
+            # (dev-6, r11, s14 all broke this way). The late-window
+            # (last 25% of span) log rise separates them cleanly:
+            # sustained rises gain +0.04..+0.10 log there, completed
+            # ramps gain ~0 or fall.
+            late_pts = [(tt, x) for tt, x in zip(tk, lk)
+                        if tt >= tk[-1] - 0.25 * span]
+            if len(late_pts) >= 5:
+                nl = len(late_pts)
+                mtl = sum(p[0] for p in late_pts) / nl
+                mxl = sum(p[1] for p in late_pts) / nl
+                denl = sum((p[0] - mtl) ** 2 for p in late_pts)
+                s_late = (sum((p[0] - mtl) * (p[1] - mxl)
+                              for p in late_pts) / denl) if denl else 0.0
+                if s_late * 0.25 * span > 0.03:
+                    onset = _refine_linear(tk, lk, onset, base)
+                    linear_done = True
+        else:
+            onset = o_curved
+        onset = min(max(onset, tk[0]), tk[-1])
     if dbg:
         print("dbg: peak=%.3f kp_t=%.2f o1=%.2f o2=%.2f onset=%.2f" % (
             peak, tk[kp], o1, o2, onset), file=sys.stderr)
@@ -321,65 +577,12 @@ def classify(ts, vs):
                     return "no_change", None
     if late - epost_m > 0.08:
         # sustained_rise: refine the onset by extrapolating the
-        # post-onset trend back to the baseline, averaging a whole-segment
-        # fit and a 30-day-window fit. A threshold-crossing onset is only
-        # late when the rise is slow, so extrapolate only when the implied
-        # back-extrapolation is large (>8 days) or the rise is slow and
-        # the implied distance exceeds 5 days; a fast rise with a sharp
-        # kink keeps its kink estimate.
-        post_pts = [(tt, x) for tt, x in zip(tk, lk) if tt >= onset]
-        if len(post_pts) >= 8:
-            n = len(post_pts)
-            mt = sum(p[0] for p in post_pts) / n
-            mx = sum(p[1] for p in post_pts) / n
-            den = sum((p[0] - mt) ** 2 for p in post_pts)
-            s_all = (sum((p[0] - mt) * (p[1] - mx) for p in post_pts)
-                     / den) if den else 0.0
-            # Slope thresholds are span-relative: a slow rise over a
-            # 3650-day span has a tiny per-day slope but a large total
-            # rise. Require the fitted rise over the remaining span
-            # to exceed 0.05 log (a flat step's fit is ~0).
-            if s_all * (tk[-1] - onset) > 0.05:
-                o_all = (base - (mx - s_all * mt)) / s_all
-                w30 = [(tt, x) for tt, x in zip(tk, lk)
-                       if onset <= tt <= onset + 30]
-                if len(w30) >= 5:
-                    m2 = len(w30)
-                    mt2 = sum(p[0] for p in w30) / m2
-                    mx2 = sum(p[1] for p in w30) / m2
-                    den2 = sum((p[0] - mt2) ** 2 for p in w30)
-                    s30 = (sum((p[0] - mt2) * (p[1] - mx2)
-                               for p in w30) / den2) if den2 else 0.0
-                    o_30 = ((base - (mx2 - s30 * mt2)) / s30
-                            if s30 * min(30, tk[-1] - onset) > 0.02
-                            else o_all)
-                else:
-                    o_30 = o_all
-                d_all = onset - o_all
-                if d_all > 8 or (d_all > 5 and s_all < 0.012):
-                    c_all = min(max(o_all, onset - 8), onset)
-                    c_30 = min(max(o_30, onset - 8), onset)
-                    o_log = 0.5 * (c_all + c_30)
-                    # A linear (in amplitude) rise is concave in log
-                    # space, so log fits overshoot backwards; a linear-space
-                    # fit nails those. Take the less aggressive of the two.
-                    post_v = [(tt, 10 ** x) for tt, x in zip(tk, lk)
-                              if tt >= onset]
-                    n3 = len(post_v)
-                    mt3 = sum(p[0] for p in post_v) / n3
-                    mx3 = sum(p[1] for p in post_v) / n3
-                    den3 = sum((p[0] - mt3) ** 2 for p in post_v)
-                    s_lin = (sum((p[0] - mt3) * (p[1] - mx3)
-                                 for p in post_v) / den3) if den3 else 0.0
-                    o_lin = onset
-                    if s_lin * (tk[-1] - onset) > 0.05 * (10 ** base):
-                        o_lin = ((10 ** base) - (mx3 - s_lin * mt3)) / s_lin
-                        o_lin = min(max(o_lin, onset - 8), onset)
-                    # Least-squares fits overshoot backwards on curved
-                    # rises (concave log curves, convex amplitude
-                    # curves), so take the LATEST (least aggressive)
-                    # candidate and clamp the move to 8 days.
-                    onset = max(o_log, o_lin)
+        # post-onset trend back to the baseline. (For a gradual rise
+        # this already ran before the label decision, so it is skipped
+        # here to avoid applying it twice; for a sharp transition it
+        # runs here, as before.)
+        if not linear_done:
+            onset = _refine_linear(tk, lk, onset, base)
         return "sustained_rise", round(onset, 4)
     return "step_stable", round(onset, 4)
 

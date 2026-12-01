@@ -17,6 +17,10 @@ Entry for make.fun competition
 - `syn.py` — 21 hand-built synthetic edge cases (rules A/B/C, slow /
   two-stage / slowing rises, small steps, steps across gaps, spikes,
   operating-level mimics, transients, drift, noisy rises, ramps).
+- `slowrise.py` — 12 synthetic cases targeting the known weak spot:
+  very slow accelerating (quadratic / exponential / cubic) rises from
+  flat, plus flat / step / spike / fast-rise controls and a slow
+  linear rise.
 - `fuzz.py` — randomized fuzzer (100 cases per seed across all labels,
   floor blocks, glitches, weekly cycles, noise).
 
@@ -49,12 +53,28 @@ three files are the local test harness.
    last-dip estimator and a CUSUM estimator (drift 0.08 log): sharp
    transitions average them; gradual ones take the earlier (the
    last-dip is a lagging upper bound, so an earlier CUSUM is
-   meaningful and a later one is implausible). A rise onset is refined
-   by back-extrapolating the post-onset trend — a whole-segment log
-   fit, a 30-day-window log fit, and a linear-amplitude fit — taking
-   the least aggressive candidate, with the move clamped to 8 days
-   and span-relative slope gates (a slow rise over a 3650-day span
-   has a tiny per-day slope but a large total rise).
+   meaningful and a later one is implausible). A gradual rise is then
+   refined by back-extrapolation, in two stages, and the refined onset
+   feeds confirmation and labelling (a slow rise is otherwise misread
+   as a step, because its late kink onset shifts the early-post window
+   and hides the continuing rise):
+   - **Curved (accelerating) rises:** a quadratic fit in amplitude over
+     a window reaching 30 days back past the kink onset (to anchor on
+     the flat baseline), gated by a slow log slope (<0.012/day, so fast
+     rises keep their kink estimate), a significant curvature, and a
+     fit-quality ratio (quadratic RMS < 0.65× linear RMS — a two-stage
+     rise scores ~0.77 and is rejected, since its parabola's vertex
+     lands decades early). The estimate is the midpoint of the fitted
+     parabola's vertex and its larger baseline root: the vertex is
+     noisy-early and the root is biased late, and the two errors are
+     anti-correlated, so their midpoint cancels them.
+   - **Near-linear rises** (the quadratic refuses them): the existing
+     back-extrapolation — whole-segment and 30-day-window log fits
+     averaged with a linear-amplitude fit, least aggressive candidate,
+     move clamped to 8 days — now also runs *before* the label decision,
+     but only when the rise is still going at the end (late-window log
+     rise over the last 25% of span > 0.03; a completed ramp is a step,
+     and moving its onset earlier flips its label).
 7. **Confirmation** (4-day slack on the brief's spans): ≥6 pre-onset
    readings spanning ≥6 days and ≥7 post-onset readings spanning
    ≥10 days, else `insufficient_data`.
@@ -78,12 +98,25 @@ positive amplitudes) so a rounded zero cannot crash a case.
 
 - **Dev examples: 8/8 PASS** (official checker), ~0.04 s/case
   (limit 1.2 s), byte-identical re-runs. Per-case onsets: dev-1
-  42.0244 (ref 42.0869), dev-4 75.4827 (ref 74.088), dev-6 50.385
+  42.0244 (ref 42.0869), dev-4 74.0255 (ref 74.088), dev-6 50.07
   (ref 50.9925), dev-7 37.38 (ref 38.9931); dev-2/5/8 `no_change`,
   dev-3 `insufficient_data`.
 - **Synthetic edge cases: 20/21.** The one miss is s05 (a +40%
   linear rise over 60 days): onset 34.86 vs true 30 — 0.9 days
-  outside the ±4-day tolerance window.
+  outside the ±4-day tolerance window (its kink onset lags by 12
+  days and the linear back-extrapolation is clamped to 8).
+- **Slow-rise suite (the fixed weak spot): 8/12**, up from 3/12 at
+  round 1. Clean quadratic rises now pass with small errors — r01
+  +2.98d, r02 −2.03d, r04 +1.16d, r07 +2.00d (baseline: +20.28d,
+  +9.69d, +17.41d, +16.54d) — and all controls pass (flat, step,
+  spike, fast-rise-as-step). Still failing: r03 (exponential rise,
+  −16.96d — the parabola's vertex lands far too early for an
+  exponential, and no fit-quality test separates it from a
+  quadratic over the observed window), r05 (cubic, +15.21d),
+  r06 (noisy quadratic, +13.38d — rejected by the ratio guard, so
+  it keeps the late kink onset), r12 (slow linear rise, +5.25d —
+  label now correct, onset still 1.25d outside; a 10/12-day clamp
+  would pass it but regresses s07, so the 8-day clamp stands).
 - **Randomized fuzz: ~81%** (85/79/80 across three 100-case seeds,
   35/50 on a fourth 50-case seed). The failures are almost all
   rise-onset precision (±5–16 days) on very slow accelerating rises
